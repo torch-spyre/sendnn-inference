@@ -142,6 +142,11 @@ def _create_sampling_params():
         min_tokens=np.random.randint(1, 10),
         stop_token_ids=[np.random.randint(0, VOCAB_SIZE) for _ in range(np.random.randint(10))],
         logit_bias={0: np.random.uniform(-3.0, 3.0)},
+        # Normally tokenized by the API frontend; set directly here so the
+        # randomized metadata test exercises bad-words index remapping.
+        _bad_words_token_ids=[
+            [np.random.randint(0, VOCAB_SIZE)] for _ in range(np.random.randint(0, 3))
+        ],
     )
 
 
@@ -261,6 +266,76 @@ def test_sampling_metadata_in_input_batch(batch_size: int):
     )
 
     compare_results(sampling_metadata, expected_sampling_metadata)
+
+
+def _make_request_state(
+    req_id: str, bad_words_token_ids: list[list[int]] | None = None
+) -> SamplingRequestState:
+    return SamplingRequestState(
+        req_id=req_id,
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=SamplingParams(
+            temperature=1.0, max_tokens=8, _bad_words_token_ids=bad_words_token_ids
+        ),
+    )
+
+
+@pytest.mark.cpu
+@pytest.mark.worker
+def test_bad_words_token_ids_remapped_to_dense_index():
+    """bad_words_token_ids must be keyed by dense batch index.
+
+    The sampler uses the dict keys to index logits rows
+    (vllm.v1.sample.ops.bad_words.apply_bad_words), so a sparse req_index key
+    can apply one request's mask to another request's row or raise IndexError.
+    """
+    device = torch.device("cpu")
+    input_batch = SamplingInputBatch(
+        max_num_reqs=4,
+        max_model_len=1024,
+        device=device,
+        pin_memory=is_pin_memory_available(),
+        vocab_size=VOCAB_SIZE,
+    )
+
+    req_without = _make_request_state("req_without")
+    req_with = _make_request_state("req_with", bad_words_token_ids=[[42]])
+    input_batch.add_request(req_without, 0)
+    input_batch.add_request(req_with, 1)
+
+    # Freeing slot 0 leaves the surviving request at sparse slot 1, which is
+    # dense row 0 in the logits.
+    input_batch.remove_request(req_without.req_id)
+
+    sampling_metadata = input_batch._make_sampling_metadata()
+    assert sampling_metadata.bad_words_token_ids == {0: [[42]]}
+
+
+@pytest.mark.cpu
+@pytest.mark.worker
+def test_clear_requests_clears_bad_words_token_ids():
+    """clear_requests() must not leak bad words into the next request.
+
+    ChunkedPrefillModelRunner.add_new_request() clears prefill_batch before
+    adding each new request at slot 0.
+    """
+    device = torch.device("cpu")
+    input_batch = SamplingInputBatch(
+        max_num_reqs=1,
+        max_model_len=1024,
+        device=device,
+        pin_memory=is_pin_memory_available(),
+        vocab_size=VOCAB_SIZE,
+    )
+
+    input_batch.add_request(_make_request_state("first", bad_words_token_ids=[[42]]), 0)
+    input_batch.clear_requests()
+    assert input_batch.bad_words_token_ids == {}
+
+    input_batch.add_request(_make_request_state("second"), 0)
+
+    sampling_metadata = input_batch._make_sampling_metadata()
+    assert sampling_metadata.bad_words_token_ids == {}
 
 
 @pytest.mark.cpu

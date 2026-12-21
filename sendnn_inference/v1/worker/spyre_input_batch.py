@@ -600,6 +600,7 @@ class SamplingInputBatch(BaseInputBatch[SamplingRequestState]):
         self.repetition_penalties_reqs = set()
         self.generators = {}
         self.num_logprobs = {}
+        self.bad_words_token_ids = {}
 
         self.has_allowed_token_ids = set()
         if self.allowed_token_ids_mask is not None:
@@ -649,6 +650,16 @@ class SamplingInputBatch(BaseInputBatch[SamplingRequestState]):
             if self.generators.get(idx) is not None
         }
 
+        # bad_words_token_ids is keyed by sparse req_index (like generators),
+        # but the sampler indexes logits rows with these keys. Remap to dense
+        # indices alongside every other compacted field, otherwise a request's
+        # entry can be applied to another request's row or index out of range.
+        bad_words_token_ids = {
+            i: self.bad_words_token_ids[idx]
+            for i, idx in enumerate(indices)
+            if idx in self.bad_words_token_ids
+        }
+
         return SamplingMetadata(
             temperature=temperature,
             all_greedy=self.all_greedy,
@@ -667,7 +678,7 @@ class SamplingInputBatch(BaseInputBatch[SamplingRequestState]):
             output_token_ids=cast(list[list[int]], self.req_output_token_ids),
             no_penalties=self.no_penalties,
             allowed_token_ids_mask=allowed_token_ids_mask,
-            bad_words_token_ids=self.bad_words_token_ids,
+            bad_words_token_ids=bad_words_token_ids,
             logitsprocs=self.logitsprocs,
         )
 
